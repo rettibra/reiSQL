@@ -1,5 +1,8 @@
+import { AuditLogger, type AuditEvent, type AuditEventType } from './audit.js';
 import { ReiSqlError } from './errors.js';
+import { resolveSecurityLimits, type SecurityLimits } from './limits.js';
 import { parseStatements } from './parser.js';
+import { matchLikePattern, validateIdentifier } from './security.js';
 import { FileStorage } from './storage.js';
 import type {
   BoxSchema,
@@ -12,6 +15,12 @@ import type {
   Statement,
   WhereExpr
 } from './types.js';
+
+export interface ReiSqlEngineOptions {
+  limits?: Partial<SecurityLimits>;
+  auditLogPath?: string;
+  maxAuditEvents?: number;
+}
 
 function validateCellValue(col: ColumnDef, value: CellValue): void {
   switch (col.type) {
@@ -50,104 +59,100 @@ function validateCellValue(col: ColumnDef, value: CellValue): void {
   }
 }
 
-function compileLikeRegex(pattern: string): RegExp {
-  let regexStr = '^';
-  for (const ch of pattern) {
-    if (ch === '%') {
-      regexStr += '.*';
-    } else if (ch === '_') {
-      regexStr += '.';
-    } else {
-      regexStr += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  regexStr += '$';
-  return new RegExp(regexStr, 'is');
-}
-
-function compareCells(col: ColumnDef, left: CellValue, op: ComparisonOp, right: CellValue): boolean {
-  if (op === 'LIKE') {
-    if (col.type !== 'TEXT' || typeof left !== 'string' || typeof right !== 'string') {
-      throw new ReiSqlError(
-        'RUNTIME_ERROR',
-        `LIKE operator can only compare TEXT column '${col.name}' with a string pattern`
-      );
-    }
-    return compileLikeRegex(right).test(left);
-  }
-
-  validateCellValue(col, right);
-
-  if (op === '=') return left === right;
-  if (op === '!=') return left !== right;
-
-  if (col.type === 'BOOL' || typeof left === 'boolean' || typeof right === 'boolean') {
-    throw new ReiSqlError(
-      'RUNTIME_ERROR',
-      `Operator '${op}' cannot be used on BOOL column '${col.name}' (use '=' or '!=')`
-    );
-  }
-
-  if (typeof left === 'number' && typeof right === 'number') {
-    switch (op) {
-      case '>':
-        return left > right;
-      case '<':
-        return left < right;
-      case '>=':
-        return left >= right;
-      case '<=':
-        return left <= right;
-    }
-  }
-
-  if (typeof left === 'string' && typeof right === 'string') {
-    switch (op) {
-      case '>':
-        return left > right;
-      case '<':
-        return left < right;
-      case '>=':
-        return left >= right;
-      case '<=':
-        return left <= right;
-    }
-  }
-
-  throw new ReiSqlError('RUNTIME_ERROR', `Incompatible types for operator '${op}' on column '${col.name}'`);
-}
-
 export class ReiSqlEngine {
   private readonly storage: FileStorage;
+  private readonly limits: SecurityLimits;
+  private readonly audit: AuditLogger;
   private snapshot: DatabaseSnapshot;
 
-  constructor(dataDir: string) {
-    this.storage = new FileStorage(dataDir);
-    this.snapshot = this.storage.load();
+  constructor(dataDir: string, options?: ReiSqlEngineOptions) {
+    this.limits = resolveSecurityLimits(options?.limits);
+    this.audit = new AuditLogger({
+      logFilePath: options?.auditLogPath,
+      maxInMemoryEvents: options?.maxAuditEvents
+    });
+    this.storage = new FileStorage(dataDir, {
+      maxSnapshotBytes: this.limits.maxSnapshotBytes,
+      maxIdentifierLength: this.limits.maxIdentifierLength,
+      maxColumnsPerBox: this.limits.maxColumnsPerBox,
+      maxRowsPerBox: this.limits.maxRowsPerBox
+    });
+
+    this.snapshot = this.loadSnapshotWithAudit();
+    this.audit.record({
+      eventType: 'ENGINE_INIT',
+      outcome: 'SUCCESS',
+      detail: `Loaded ${Object.keys(this.snapshot.boxes).length} box(es)`
+    });
+  }
+
+  private loadSnapshotWithAudit(): DatabaseSnapshot {
+    try {
+      const { snapshot, migratedFromLegacy } = this.storage.loadDetailed();
+      if (migratedFromLegacy) {
+        this.audit.record({
+          eventType: 'STORAGE_MIGRATE',
+          outcome: 'SUCCESS',
+          detail: 'Migrated legacy v1 snapshot in memory to v2 checksummed model'
+        });
+      } else {
+        this.audit.record({
+          eventType: 'STORAGE_LOAD',
+          outcome: 'SUCCESS',
+          detail: `Verified snapshot (${Object.keys(snapshot.boxes).length} box(es))`
+        });
+      }
+      return snapshot;
+    } catch (err) {
+      this.audit.record({
+        eventType: 'STORAGE_INTEGRITY_FAILURE',
+        outcome: 'ERROR',
+        detail: err instanceof ReiSqlError ? err.code : 'STORAGE_ERROR'
+      });
+      throw err;
+    }
   }
 
   reload(): void {
-    this.snapshot = this.storage.load();
+    this.snapshot = this.loadSnapshotWithAudit();
   }
 
   getDataDir(): string {
     return this.storage.dataDir;
   }
 
+  getLimits(): Readonly<SecurityLimits> {
+    return { ...this.limits };
+  }
+
+  getAuditLog(): readonly AuditEvent[] {
+    return this.audit.getEvents();
+  }
+
   listBoxNames(): string[] {
     return Object.values(this.snapshot.boxes).map((b) => b.name);
   }
 
+  private assertTimeBudget(startedAtMs: number): void {
+    if (Date.now() - startedAtMs > this.limits.maxExecutionTimeMs) {
+      throw new ReiSqlError(
+        'LIMIT_ERROR',
+        `Query execution exceeded time budget of ${this.limits.maxExecutionTimeMs}ms`
+      );
+    }
+  }
+
   private getBoxOrThrow(name: string): BoxSchema {
+    validateIdentifier(name, 'box name', this.limits.maxIdentifierLength);
     const key = name.toLowerCase();
-    const box = this.snapshot.boxes[key];
-    if (!box) {
+    if (!Object.prototype.hasOwnProperty.call(this.snapshot.boxes, key)) {
       throw new ReiSqlError('RUNTIME_ERROR', `Box '${name}' doesn't exist yet~`);
     }
-    return box;
+    return this.snapshot.boxes[key];
   }
 
   private resolveColumn(box: BoxSchema, colName: string): ColumnDef {
+    validateIdentifier(colName, 'column name', this.limits.maxIdentifierLength);
     const lower = colName.toLowerCase();
     const found = box.columns.find((c) => c.name.toLowerCase() === lower);
     if (!found) {
@@ -159,14 +164,77 @@ export class ReiSqlEngine {
     return found;
   }
 
-  private validateWhere(box: BoxSchema, expr: WhereExpr): void {
+  private compareCells(col: ColumnDef, left: CellValue, op: ComparisonOp, right: CellValue): boolean {
+    if (op === 'LIKE') {
+      if (col.type !== 'TEXT' || typeof left !== 'string' || typeof right !== 'string') {
+        throw new ReiSqlError(
+          'RUNTIME_ERROR',
+          `LIKE operator can only compare TEXT column '${col.name}' with a string pattern`
+        );
+      }
+      return matchLikePattern(
+        left,
+        right,
+        this.limits.maxLikePatternLength,
+        this.limits.maxLikeWildcards
+      );
+    }
+
+    validateCellValue(col, right);
+
+    if (op === '=') return left === right;
+    if (op === '!=') return left !== right;
+
+    if (col.type === 'BOOL' || typeof left === 'boolean' || typeof right === 'boolean') {
+      throw new ReiSqlError(
+        'RUNTIME_ERROR',
+        `Operator '${op}' cannot be used on BOOL column '${col.name}' (use '=' or '!=')`
+      );
+    }
+
+    if (typeof left === 'number' && typeof right === 'number') {
+      switch (op) {
+        case '>':
+          return left > right;
+        case '<':
+          return left < right;
+        case '>=':
+          return left >= right;
+        case '<=':
+          return left <= right;
+      }
+    }
+
+    if (typeof left === 'string' && typeof right === 'string') {
+      switch (op) {
+        case '>':
+          return left > right;
+        case '<':
+          return left < right;
+        case '>=':
+          return left >= right;
+        case '<=':
+          return left <= right;
+      }
+    }
+
+    throw new ReiSqlError('RUNTIME_ERROR', `Incompatible types for operator '${op}' on column '${col.name}'`);
+  }
+
+  private validateWhere(box: BoxSchema, expr: WhereExpr, depth = 1): void {
+    if (depth > this.limits.maxNestingDepth) {
+      throw new ReiSqlError(
+        'LIMIT_ERROR',
+        `WHEN expression exceeds maximum nesting depth of ${this.limits.maxNestingDepth}`
+      );
+    }
     switch (expr.type) {
       case 'binary_logic':
-        this.validateWhere(box, expr.left);
-        this.validateWhere(box, expr.right);
+        this.validateWhere(box, expr.left, depth + 1);
+        this.validateWhere(box, expr.right, depth + 1);
         return;
       case 'not':
-        this.validateWhere(box, expr.expr);
+        this.validateWhere(box, expr.expr, depth + 1);
         return;
       case 'comparison': {
         const col = this.resolveColumn(box, expr.column);
@@ -202,27 +270,76 @@ export class ReiSqlEngine {
         return !this.evaluateWhere(box, row, expr.expr);
       case 'comparison': {
         const col = this.resolveColumn(box, expr.column);
-        return compareCells(col, row[col.name], expr.op, expr.value);
+        return this.compareCells(col, row[col.name], expr.op, expr.value);
       }
     }
   }
 
   executeSource(source: string): QueryExecutionResult[] {
-    const statements = parseStatements(source);
-    return statements.map((stmt) => this.executeStatement(stmt));
+    const startedAtMs = Date.now();
+    let statements: Statement[];
+    try {
+      statements = parseStatements(source, this.limits);
+    } catch (err) {
+      this.recordFailureAudit('INPUT_REJECTED', err);
+      throw err;
+    }
+
+    const results: QueryExecutionResult[] = [];
+    for (const stmt of statements) {
+      this.assertTimeBudget(startedAtMs);
+      results.push(this.executeStatement(stmt, startedAtMs));
+    }
+    return results;
   }
 
-  executeStatement(stmt: Statement): QueryExecutionResult {
+  executeStatement(stmt: Statement, startedAtMs = Date.now()): QueryExecutionResult {
+    try {
+      return this.executeStatementInternal(stmt, startedAtMs);
+    } catch (err) {
+      this.recordFailureAudit(stmt.kind, err, 'boxName' in stmt ? stmt.boxName : undefined);
+      throw err;
+    }
+  }
+
+  private recordFailureAudit(context: string, err: unknown, target?: string): void {
+    let eventType: AuditEventType = 'INPUT_REJECTED';
+    let detail = context;
+    if (err instanceof ReiSqlError) {
+      if (err.code === 'LIMIT_ERROR') {
+        eventType = 'LIMIT_EXCEEDED';
+      } else if (err.code === 'STORAGE_ERROR') {
+        eventType = 'STORAGE_INTEGRITY_FAILURE';
+      }
+      detail = `${context}:${err.code}`;
+    }
+    this.audit.record({
+      eventType,
+      outcome: err instanceof ReiSqlError && err.code === 'STORAGE_ERROR' ? 'ERROR' : 'DENIED',
+      ...(target ? { target } : {}),
+      detail
+    });
+  }
+
+  private executeStatementInternal(stmt: Statement, startedAtMs: number): QueryExecutionResult {
     const politeTag = stmt.polite ? ' (so polite! 🌸)' : '';
 
     switch (stmt.kind) {
       case 'SUMMON_BOX': {
+        validateIdentifier(stmt.boxName, 'box name', this.limits.maxIdentifierLength);
+        if (stmt.columns.length === 0 || stmt.columns.length > this.limits.maxColumnsPerBox) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `Box '${stmt.boxName}' must have between 1 and ${this.limits.maxColumnsPerBox} columns`
+          );
+        }
         const key = stmt.boxName.toLowerCase();
-        if (this.snapshot.boxes[key]) {
+        if (Object.prototype.hasOwnProperty.call(this.snapshot.boxes, key)) {
           throw new ReiSqlError('RUNTIME_ERROR', `Box '${stmt.boxName}' already exists~`);
         }
         const seenCols = new Set<string>();
         for (const col of stmt.columns) {
+          validateIdentifier(col.name, 'column name', this.limits.maxIdentifierLength);
           const lower = col.name.toLowerCase();
           if (seenCols.has(lower)) {
             throw new ReiSqlError('RUNTIME_ERROR', `Duplicate column name '${col.name}' in box '${stmt.boxName}'`);
@@ -238,6 +355,12 @@ export class ReiSqlEngine {
           updatedAt: now
         };
         this.storage.save(this.snapshot);
+        this.audit.record({
+          eventType: 'SCHEMA_CREATE',
+          outcome: 'SUCCESS',
+          target: stmt.boxName,
+          detail: `Created box with ${stmt.columns.length} column(s)`
+        });
         return {
           statementKind: 'SUMMON_BOX',
           polite: stmt.polite,
@@ -249,6 +372,12 @@ export class ReiSqlEngine {
         const box = this.getBoxOrThrow(stmt.boxName);
         delete this.snapshot.boxes[box.name.toLowerCase()];
         this.storage.save(this.snapshot);
+        this.audit.record({
+          eventType: 'SCHEMA_DROP',
+          outcome: 'SUCCESS',
+          target: box.name,
+          detail: 'Dropped box'
+        });
         return {
           statementKind: 'POOF_BOX',
           polite: stmt.polite,
@@ -258,6 +387,11 @@ export class ReiSqlEngine {
 
       case 'LIST_BOXES': {
         const boxes = Object.values(this.snapshot.boxes);
+        this.audit.record({
+          eventType: 'QUERY_READ',
+          outcome: 'SUCCESS',
+          detail: `LIST_BOXES (${boxes.length} box(es))`
+        });
         return {
           statementKind: 'LIST_BOXES',
           polite: stmt.polite,
@@ -274,6 +408,12 @@ export class ReiSqlEngine {
 
       case 'PEEK_SCHEMA': {
         const box = this.getBoxOrThrow(stmt.boxName);
+        this.audit.record({
+          eventType: 'QUERY_READ',
+          outcome: 'SUCCESS',
+          target: box.name,
+          detail: 'PEEK_SCHEMA'
+        });
         return {
           statementKind: 'PEEK_SCHEMA',
           polite: stmt.polite,
@@ -287,8 +427,20 @@ export class ReiSqlEngine {
 
       case 'PUT_IN': {
         const box = this.getBoxOrThrow(stmt.boxName);
-        let targetColumns: ColumnDef[];
+        if (stmt.rows.length > this.limits.maxInsertBatchRows) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `PUT_IN batch size (${stmt.rows.length}) exceeds limit of ${this.limits.maxInsertBatchRows} rows`
+          );
+        }
+        if (box.rows.length + stmt.rows.length > this.limits.maxRowsPerBox) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `Box '${box.name}' would exceed maximum row capacity of ${this.limits.maxRowsPerBox}`
+          );
+        }
 
+        let targetColumns: ColumnDef[];
         if (stmt.columns === null) {
           targetColumns = box.columns;
         } else {
@@ -315,17 +467,24 @@ export class ReiSqlEngine {
 
         const newRows: RowRecord[] = [];
         for (const tuple of stmt.rows) {
+          this.assertTimeBudget(startedAtMs);
           if (tuple.length !== targetColumns.length) {
             throw new ReiSqlError(
               'RUNTIME_ERROR',
               `Expected ${targetColumns.length} value(s) for box '${box.name}', got ${tuple.length}`
             );
           }
-          const record: RowRecord = {};
+          const record: RowRecord = Object.create(null) as RowRecord;
           for (let i = 0; i < targetColumns.length; i++) {
             const col = targetColumns[i];
             const val = tuple[i];
             validateCellValue(col, val);
+            if (typeof val === 'string' && val.length > this.limits.maxStringLength) {
+              throw new ReiSqlError(
+                'LIMIT_ERROR',
+                `String value exceeds maximum length of ${this.limits.maxStringLength} characters`
+              );
+            }
             record[col.name] = val;
           }
           newRows.push(record);
@@ -334,6 +493,12 @@ export class ReiSqlEngine {
         box.rows.push(...newRows);
         box.updatedAt = new Date().toISOString();
         this.storage.save(this.snapshot);
+        this.audit.record({
+          eventType: 'DATA_INSERT',
+          outcome: 'SUCCESS',
+          target: box.name,
+          affectedCount: newRows.length
+        });
         return {
           statementKind: 'PUT_IN',
           polite: stmt.polite,
@@ -344,6 +509,13 @@ export class ReiSqlEngine {
 
       case 'PEEK': {
         const box = this.getBoxOrThrow(stmt.boxName);
+        if (stmt.only !== undefined && stmt.only > this.limits.maxResultRows) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `ONLY limit ${stmt.only} exceeds maximum result size of ${this.limits.maxResultRows} rows`
+          );
+        }
+
         const projectedCols =
           stmt.columns === '*'
             ? box.columns
@@ -354,9 +526,18 @@ export class ReiSqlEngine {
         }
         const sortCol = stmt.sort ? this.resolveColumn(box, stmt.sort.column) : null;
 
-        let matched = stmt.when
-          ? box.rows.filter((r) => this.evaluateWhere(box, r, stmt.when!))
-          : [...box.rows];
+        let matched: RowRecord[];
+        if (stmt.when) {
+          matched = [];
+          for (let i = 0; i < box.rows.length; i++) {
+            if ((i & 255) === 0) this.assertTimeBudget(startedAtMs);
+            if (this.evaluateWhere(box, box.rows[i], stmt.when)) {
+              matched.push(box.rows[i]);
+            }
+          }
+        } else {
+          matched = [...box.rows];
+        }
 
         if (sortCol && stmt.sort) {
           const dir = stmt.sort.direction === 'DESC' ? -1 : 1;
@@ -377,6 +558,20 @@ export class ReiSqlEngine {
         if (stmt.only !== undefined) {
           matched = matched.slice(0, stmt.only);
         }
+
+        if (matched.length > this.limits.maxResultRows) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `PEEK matched ${matched.length} row(s), exceeding limit of ${this.limits.maxResultRows}. Narrow with WHEN or ONLY`
+          );
+        }
+
+        this.audit.record({
+          eventType: 'QUERY_READ',
+          outcome: 'SUCCESS',
+          target: box.name,
+          affectedCount: matched.length
+        });
 
         return {
           statementKind: 'PEEK',
@@ -405,11 +600,19 @@ export class ReiSqlEngine {
           }
           seenAssign.add(lower);
           validateCellValue(col, a.value);
+          if (typeof a.value === 'string' && a.value.length > this.limits.maxStringLength) {
+            throw new ReiSqlError(
+              'LIMIT_ERROR',
+              `String value exceeds maximum length of ${this.limits.maxStringLength} characters`
+            );
+          }
           return { col, value: a.value };
         });
 
         let updatedCount = 0;
-        for (const row of box.rows) {
+        for (let i = 0; i < box.rows.length; i++) {
+          if ((i & 255) === 0) this.assertTimeBudget(startedAtMs);
+          const row = box.rows[i];
           if (!stmt.when || this.evaluateWhere(box, row, stmt.when)) {
             for (const { col, value } of validatedAssignments) {
               row[col.name] = value;
@@ -422,6 +625,12 @@ export class ReiSqlEngine {
           box.updatedAt = new Date().toISOString();
           this.storage.save(this.snapshot);
         }
+        this.audit.record({
+          eventType: 'DATA_UPDATE',
+          outcome: 'SUCCESS',
+          target: box.name,
+          affectedCount: updatedCount
+        });
 
         return {
           statementKind: 'PAT_UPDATE',
@@ -438,15 +647,27 @@ export class ReiSqlEngine {
         }
 
         const before = box.rows.length;
-        box.rows = stmt.when
-          ? box.rows.filter((r) => !this.evaluateWhere(box, r, stmt.when!))
-          : [];
+        const kept: RowRecord[] = [];
+        for (let i = 0; i < box.rows.length; i++) {
+          if ((i & 255) === 0) this.assertTimeBudget(startedAtMs);
+          const row = box.rows[i];
+          if (stmt.when && !this.evaluateWhere(box, row, stmt.when)) {
+            kept.push(row);
+          }
+        }
+        box.rows = kept;
         const deletedCount = before - box.rows.length;
 
         if (deletedCount > 0) {
           box.updatedAt = new Date().toISOString();
           this.storage.save(this.snapshot);
         }
+        this.audit.record({
+          eventType: 'DATA_DELETE',
+          outcome: 'SUCCESS',
+          target: box.name,
+          affectedCount: deletedCount
+        });
 
         return {
           statementKind: 'BYE_BYE',

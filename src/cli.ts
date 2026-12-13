@@ -4,8 +4,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ReiSqlEngine } from './engine.js';
-import { formatReiSqlError } from './errors.js';
+import { ReiSqlError, formatReiSqlError } from './errors.js';
 import { formatExecutionResult } from './formatter.js';
+import { DEFAULT_SECURITY_LIMITS } from './limits.js';
+import { validateDirectoryPath, validateRegularFilePath } from './security.js';
 
 const REPL_HELP_TEXT = `
 🌸 reiSQL Cute Command Reference
@@ -67,16 +69,20 @@ function hasUnbalancedSyntax(input: string): boolean {
 
 function parseCliArgs(argv: string[]): {
   dataDir: string;
+  auditLogPath?: string;
   scriptPath?: string;
   execQuery?: string;
   showHelp: boolean;
 } {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const defaultDataDir = process.env.REISQL_DATA_DIR
-    ? path.resolve(process.env.REISQL_DATA_DIR)
+    ? validateDirectoryPath(process.env.REISQL_DATA_DIR, 'REISQL_DATA_DIR')
     : path.resolve(__dirname, '..', '..', 'data');
 
   let dataDir = defaultDataDir;
+  let auditLogPath = process.env.REISQL_AUDIT_LOG
+    ? validateRegularFilePath(process.env.REISQL_AUDIT_LOG, undefined, 'REISQL_AUDIT_LOG')
+    : undefined;
   let scriptPath: string | undefined;
   let execQuery: string | undefined;
   let showHelp = false;
@@ -85,16 +91,34 @@ function parseCliArgs(argv: string[]): {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       showHelp = true;
-    } else if ((arg === '--data' || arg === '-d') && argv[i + 1]) {
-      dataDir = path.resolve(argv[++i]);
-    } else if ((arg === '--exec' || arg === '-e') && argv[i + 1]) {
-      execQuery = argv[++i];
-    } else if (!arg.startsWith('-') && !scriptPath) {
-      scriptPath = path.resolve(arg);
+    } else if (arg === '--data' || arg === '-d') {
+      const next = argv[++i];
+      if (!next) {
+        throw new ReiSqlError('VALIDATION_ERROR', `Flag '${arg}' requires a directory path`);
+      }
+      dataDir = validateDirectoryPath(next, 'data directory');
+    } else if (arg === '--audit-log') {
+      const next = argv[++i];
+      if (!next) {
+        throw new ReiSqlError('VALIDATION_ERROR', "Flag '--audit-log' requires a file path");
+      }
+      auditLogPath = validateRegularFilePath(next, undefined, 'audit log path');
+    } else if (arg === '--exec' || arg === '-e') {
+      const next = argv[++i];
+      if (next === undefined) {
+        throw new ReiSqlError('VALIDATION_ERROR', `Flag '${arg}' requires a query string`);
+      }
+      execQuery = next;
+    } else if (arg.startsWith('-')) {
+      throw new ReiSqlError('VALIDATION_ERROR', `Unknown CLI flag '${arg}'`);
+    } else if (!scriptPath) {
+      scriptPath = validateRegularFilePath(arg, undefined, 'script path');
+    } else {
+      throw new ReiSqlError('VALIDATION_ERROR', 'Multiple script files provided; expected at most one');
     }
   }
 
-  return { dataDir, scriptPath, execQuery, showHelp };
+  return { dataDir, auditLogPath, scriptPath, execQuery, showHelp };
 }
 
 function runSource(engine: ReiSqlEngine, source: string): boolean {
@@ -114,7 +138,7 @@ async function startRepl(engine: ReiSqlEngine): Promise<void> {
   const isInteractive = Boolean(process.stdin.isTTY);
   if (isInteractive) {
     console.log('🌸✨ Welcome to reiSQL v1.0.0! ✨🌸');
-    console.log(`📦 Data folder: ${engine.getDataDir()}`);
+    console.log(`📦 Data folder: ${path.basename(engine.getDataDir())}`);
     console.log("Type '.help' for cute commands, or 'nighty_night' / '.exit' to quit~\n");
   }
 
@@ -167,7 +191,21 @@ async function startRepl(engine: ReiSqlEngine): Promise<void> {
         }
       }
 
-      buffer = buffer ? `${buffer}\n${rawLine}` : rawLine;
+      const nextBuffer = buffer ? `${buffer}\n${rawLine}` : rawLine;
+      if (nextBuffer.length > DEFAULT_SECURITY_LIMITS.maxQueryLength) {
+        buffer = '';
+        console.error(
+          formatReiSqlError(
+            new ReiSqlError(
+              'LIMIT_ERROR',
+              `REPL input exceeds maximum length of ${DEFAULT_SECURITY_LIMITS.maxQueryLength} characters`
+            )
+          )
+        );
+        promptNext();
+        return;
+      }
+      buffer = nextBuffer;
 
       if (hasUnbalancedSyntax(buffer)) {
         promptNext();
@@ -194,11 +232,15 @@ async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
 
   if (args.showHelp) {
-    console.log(`Usage: reisql [script.reisql] [--data <dir>] [--exec "<query>"]\n\n${REPL_HELP_TEXT}`);
+    console.log(
+      `Usage: reisql [script.reisql] [--data <dir>] [--audit-log <file>] [--exec "<query>"]\n\n${REPL_HELP_TEXT}`
+    );
     return;
   }
 
-  const engine = new ReiSqlEngine(args.dataDir);
+  const engine = new ReiSqlEngine(args.dataDir, {
+    auditLogPath: args.auditLogPath
+  });
 
   if (args.execQuery !== undefined) {
     const ok = runSource(engine, args.execQuery);
@@ -208,7 +250,20 @@ async function main(): Promise<void> {
 
   if (args.scriptPath) {
     if (!fs.existsSync(args.scriptPath)) {
-      console.error(`💫 Oopsie! Script file not found: ${args.scriptPath}`);
+      console.error(`💫 Oopsie! [VALIDATION_ERROR]: Script file '${path.basename(args.scriptPath)}' was not found`);
+      process.exitCode = 1;
+      return;
+    }
+    const stat = fs.statSync(args.scriptPath);
+    if (stat.size > DEFAULT_SECURITY_LIMITS.maxScriptBytes) {
+      console.error(
+        formatReiSqlError(
+          new ReiSqlError(
+            'LIMIT_ERROR',
+            `Script file exceeds maximum allowed size of ${DEFAULT_SECURITY_LIMITS.maxScriptBytes} bytes`
+          )
+        )
+      );
       process.exitCode = 1;
       return;
     }

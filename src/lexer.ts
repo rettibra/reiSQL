@@ -1,4 +1,6 @@
 import { ReiSqlError } from './errors.js';
+import { resolveSecurityLimits, type SecurityLimits } from './limits.js';
+import { assertNoNullBytes } from './security.js';
 import type { SourcePosition, Token } from './types.js';
 
 const KEYWORDS = new Set<string>([
@@ -52,7 +54,20 @@ function isIdentPart(ch: string): boolean {
   return isIdentStart(ch) || isDigit(ch);
 }
 
-export function tokenize(input: string): Token[] {
+export function tokenize(input: string, limitOverrides?: Partial<SecurityLimits>): Token[] {
+  if (typeof input !== 'string') {
+    throw new ReiSqlError('VALIDATION_ERROR', 'Query source must be a string');
+  }
+  const limits = resolveSecurityLimits(limitOverrides);
+  assertNoNullBytes(input, 'query source');
+
+  if (input.length > limits.maxQueryLength) {
+    throw new ReiSqlError(
+      'LIMIT_ERROR',
+      `Query exceeds maximum allowed length of ${limits.maxQueryLength} characters`
+    );
+  }
+
   const tokens: Token[] = [];
   let idx = 0;
   let line = 1;
@@ -60,6 +75,17 @@ export function tokenize(input: string): Token[] {
 
   const peek = (offset = 0): string => input[idx + offset] ?? '';
   const pos = (): SourcePosition => ({ line, column });
+
+  const pushToken = (token: Token): void => {
+    if (tokens.length >= limits.maxTokens) {
+      throw new ReiSqlError(
+        'LIMIT_ERROR',
+        `Query exceeds maximum token limit of ${limits.maxTokens}`,
+        token.pos
+      );
+    }
+    tokens.push(token);
+  };
 
   const advance = (count = 1): void => {
     for (let i = 0; i < count; i++) {
@@ -94,14 +120,14 @@ export function tokenize(input: string): Token[] {
     // Statement terminators: ;, ~, :3
     if (ch === ';' || ch === '~') {
       advance();
-      tokens.push({ kind: 'TERMINATOR', value: ch, pos: startPos });
+      pushToken({ kind: 'TERMINATOR', value: ch, pos: startPos });
       continue;
     }
 
     if (ch === ':') {
       if (peek(1) === '3') {
         advance(2);
-        tokens.push({ kind: 'TERMINATOR', value: ':3', pos: startPos });
+        pushToken({ kind: 'TERMINATOR', value: ':3', pos: startPos });
         continue;
       }
       throw new ReiSqlError(
@@ -114,49 +140,49 @@ export function tokenize(input: string): Token[] {
     // Punctuation
     if (ch === '(') {
       advance();
-      tokens.push({ kind: 'LPAREN', value: '(', pos: startPos });
+      pushToken({ kind: 'LPAREN', value: '(', pos: startPos });
       continue;
     }
     if (ch === ')') {
       advance();
-      tokens.push({ kind: 'RPAREN', value: ')', pos: startPos });
+      pushToken({ kind: 'RPAREN', value: ')', pos: startPos });
       continue;
     }
     if (ch === ',') {
       advance();
-      tokens.push({ kind: 'COMMA', value: ',', pos: startPos });
+      pushToken({ kind: 'COMMA', value: ',', pos: startPos });
       continue;
     }
     if (ch === '*') {
       advance();
-      tokens.push({ kind: 'STAR', value: '*', pos: startPos });
+      pushToken({ kind: 'STAR', value: '*', pos: startPos });
       continue;
     }
 
     // Operators
     if (ch === '!' && peek(1) === '=') {
       advance(2);
-      tokens.push({ kind: 'OPERATOR', value: '!=', pos: startPos });
+      pushToken({ kind: 'OPERATOR', value: '!=', pos: startPos });
       continue;
     }
     if (ch === '<' && peek(1) === '>') {
       advance(2);
-      tokens.push({ kind: 'OPERATOR', value: '!=', pos: startPos });
+      pushToken({ kind: 'OPERATOR', value: '!=', pos: startPos });
       continue;
     }
     if (ch === '>' && peek(1) === '=') {
       advance(2);
-      tokens.push({ kind: 'OPERATOR', value: '>=', pos: startPos });
+      pushToken({ kind: 'OPERATOR', value: '>=', pos: startPos });
       continue;
     }
     if (ch === '<' && peek(1) === '=') {
       advance(2);
-      tokens.push({ kind: 'OPERATOR', value: '<=', pos: startPos });
+      pushToken({ kind: 'OPERATOR', value: '<=', pos: startPos });
       continue;
     }
     if (ch === '=' || ch === '>' || ch === '<') {
       advance();
-      tokens.push({ kind: 'OPERATOR', value: ch, pos: startPos });
+      pushToken({ kind: 'OPERATOR', value: ch, pos: startPos });
       continue;
     }
 
@@ -181,30 +207,46 @@ export function tokenize(input: string): Token[] {
           }
           const esc = peek();
           advance();
+          let decoded: string;
           switch (esc) {
             case 'n':
-              str += '\n';
+              decoded = '\n';
               break;
             case 'r':
-              str += '\r';
+              decoded = '\r';
               break;
             case 't':
-              str += '\t';
+              decoded = '\t';
               break;
             case '\\':
-              str += '\\';
+              decoded = '\\';
               break;
             case '"':
-              str += '"';
+              decoded = '"';
               break;
             case "'":
-              str += "'";
+              decoded = "'";
               break;
             default:
-              str += esc;
+              decoded = esc;
               break;
           }
+          if (str.length + 1 > limits.maxStringLength) {
+            throw new ReiSqlError(
+              'LIMIT_ERROR',
+              `String literal exceeds maximum length of ${limits.maxStringLength} characters`,
+              startPos
+            );
+          }
+          str += decoded;
           continue;
+        }
+        if (str.length + 1 > limits.maxStringLength) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `String literal exceeds maximum length of ${limits.maxStringLength} characters`,
+            startPos
+          );
         }
         str += cur;
         advance();
@@ -218,7 +260,7 @@ export function tokenize(input: string): Token[] {
         );
       }
 
-      tokens.push({ kind: 'STRING', value: str, pos: startPos });
+      pushToken({ kind: 'STRING', value: str, pos: startPos });
       continue;
     }
 
@@ -248,7 +290,10 @@ export function tokenize(input: string): Token[] {
           advance();
         }
       }
-      tokens.push({ kind: 'NUMBER', value: numStr, pos: startPos });
+      if (numStr.length > 64) {
+        throw new ReiSqlError('LIMIT_ERROR', 'Numeric literal exceeds maximum digit length', startPos);
+      }
+      pushToken({ kind: 'NUMBER', value: numStr, pos: startPos });
       continue;
     }
 
@@ -258,24 +303,31 @@ export function tokenize(input: string): Token[] {
       while (idx < input.length && isIdentPart(peek())) {
         ident += peek();
         advance();
+        if (ident.length > limits.maxIdentifierLength) {
+          throw new ReiSqlError(
+            'LIMIT_ERROR',
+            `Identifier exceeds maximum length of ${limits.maxIdentifierLength} characters`,
+            startPos
+          );
+        }
       }
       const upper = ident.toUpperCase();
       if (BOOL_LITERALS[upper]) {
-        tokens.push({
+        pushToken({
           kind: 'BOOL',
           value: BOOL_LITERALS[upper],
           upper,
           pos: startPos
         });
       } else if (KEYWORDS.has(upper)) {
-        tokens.push({
+        pushToken({
           kind: 'KEYWORD',
           value: ident,
           upper,
           pos: startPos
         });
       } else {
-        tokens.push({
+        pushToken({
           kind: 'IDENT',
           value: ident,
           pos: startPos
@@ -286,7 +338,7 @@ export function tokenize(input: string): Token[] {
 
     throw new ReiSqlError(
       'LEXER_ERROR',
-      `Unexpected character '${ch}'`,
+      `Unexpected character (code 0x${ch.charCodeAt(0).toString(16)})`,
       startPos
     );
   }

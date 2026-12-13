@@ -1,5 +1,7 @@
 import { ReiSqlError } from './errors.js';
 import { tokenize } from './lexer.js';
+import { resolveSecurityLimits, type SecurityLimits } from './limits.js';
+import { normalizeLikePattern, validateIdentifier } from './security.js';
 import type {
   CellValue,
   ColumnDef,
@@ -15,10 +17,13 @@ const COLUMN_TYPES = new Set<ColumnType>(['INT', 'NUM', 'TEXT', 'BOOL']);
 
 class Parser {
   private readonly tokens: Token[];
+  private readonly limits: SecurityLimits;
   private cursor = 0;
+  private whereNodeCount = 0;
 
-  constructor(tokens: Token[]) {
+  constructor(tokens: Token[], limits: SecurityLimits) {
     this.tokens = tokens;
+    this.limits = limits;
   }
 
   private current(offset = 0): Token {
@@ -58,7 +63,14 @@ class Parser {
     const tok = this.current();
     if (tok.kind === 'IDENT') {
       this.advance();
-      return tok.value;
+      try {
+        return validateIdentifier(tok.value, label, this.limits.maxIdentifierLength);
+      } catch (err) {
+        if (err instanceof ReiSqlError) {
+          throw new ReiSqlError(err.code, err.message, tok.pos);
+        }
+        throw err;
+      }
     }
     throw new ReiSqlError(
       'PARSER_ERROR',
@@ -83,7 +95,11 @@ class Parser {
     const tok = this.current();
     if (tok.kind === 'NUMBER') {
       this.advance();
-      return Number(tok.value);
+      const num = Number(tok.value);
+      if (!Number.isFinite(num)) {
+        throw new ReiSqlError('PARSER_ERROR', 'Numeric literal is out of finite range', tok.pos);
+      }
+      return num;
     }
     if (tok.kind === 'STRING') {
       this.advance();
@@ -104,6 +120,13 @@ class Parser {
     const items: string[] = [this.expectIdentifier('column name')];
     while (this.current().kind === 'COMMA') {
       this.advance();
+      if (items.length >= this.limits.maxColumnsPerBox) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `Column list exceeds maximum of ${this.limits.maxColumnsPerBox} columns`,
+          this.current().pos
+        );
+      }
       items.push(this.expectIdentifier('column name'));
     }
     return items;
@@ -114,49 +137,85 @@ class Parser {
     const values: CellValue[] = [this.parseLiteral()];
     while (this.current().kind === 'COMMA') {
       this.advance();
+      if (values.length >= this.limits.maxColumnsPerBox) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `Tuple exceeds maximum of ${this.limits.maxColumnsPerBox} values`,
+          this.current().pos
+        );
+      }
       values.push(this.parseLiteral());
     }
     this.expectKind('RPAREN', "')'");
     return values;
   }
 
-  private parseWhereExpr(): WhereExpr {
-    return this.parseOrExpr();
+  private bumpWhereNodes(pos: Token['pos']): void {
+    this.whereNodeCount++;
+    if (this.whereNodeCount > this.limits.maxWhereNodes) {
+      throw new ReiSqlError(
+        'LIMIT_ERROR',
+        `WHEN clause exceeds maximum complexity of ${this.limits.maxWhereNodes} nodes`,
+        pos
+      );
+    }
   }
 
-  private parseOrExpr(): WhereExpr {
-    let left = this.parseAndExpr();
+  private parseWhereExpr(depth = 1): WhereExpr {
+    if (depth > this.limits.maxNestingDepth) {
+      throw new ReiSqlError(
+        'LIMIT_ERROR',
+        `WHEN expression exceeds maximum nesting depth of ${this.limits.maxNestingDepth}`,
+        this.current().pos
+      );
+    }
+    return this.parseOrExpr(depth);
+  }
+
+  private parseOrExpr(depth: number): WhereExpr {
+    let left = this.parseAndExpr(depth);
     while (this.matchKeyword('OR')) {
-      const right = this.parseAndExpr();
+      this.bumpWhereNodes(this.current().pos);
+      const right = this.parseAndExpr(depth);
       left = { type: 'binary_logic', op: 'OR', left, right };
     }
     return left;
   }
 
-  private parseAndExpr(): WhereExpr {
-    let left = this.parseNotExpr();
+  private parseAndExpr(depth: number): WhereExpr {
+    let left = this.parseNotExpr(depth);
     while (this.matchKeyword('AND')) {
-      const right = this.parseNotExpr();
+      this.bumpWhereNodes(this.current().pos);
+      const right = this.parseNotExpr(depth);
       left = { type: 'binary_logic', op: 'AND', left, right };
     }
     return left;
   }
 
-  private parseNotExpr(): WhereExpr {
+  private parseNotExpr(depth: number): WhereExpr {
     if (this.matchKeyword('NOT')) {
-      return { type: 'not', expr: this.parseNotExpr() };
+      if (depth + 1 > this.limits.maxNestingDepth) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `WHEN expression exceeds maximum nesting depth of ${this.limits.maxNestingDepth}`,
+          this.current().pos
+        );
+      }
+      this.bumpWhereNodes(this.current().pos);
+      return { type: 'not', expr: this.parseNotExpr(depth + 1) };
     }
-    return this.parsePrimaryExpr();
+    return this.parsePrimaryExpr(depth);
   }
 
-  private parsePrimaryExpr(): WhereExpr {
+  private parsePrimaryExpr(depth: number): WhereExpr {
     if (this.current().kind === 'LPAREN') {
       this.advance();
-      const inner = this.parseWhereExpr();
+      const inner = this.parseWhereExpr(depth + 1);
       this.expectKind('RPAREN', "')'");
       return inner;
     }
 
+    this.bumpWhereNodes(this.current().pos);
     const column = this.expectIdentifier('column name');
     const opTok = this.current();
     let op: ComparisonOp;
@@ -175,11 +234,18 @@ class Parser {
     }
 
     const value = this.parseLiteral();
-    if (op === 'LIKE' && typeof value !== 'string') {
-      throw new ReiSqlError(
-        'PARSER_ERROR',
-        `LIKE operator requires a string pattern`,
-        opTok.pos
+    if (op === 'LIKE') {
+      if (typeof value !== 'string') {
+        throw new ReiSqlError(
+          'PARSER_ERROR',
+          `LIKE operator requires a string pattern`,
+          opTok.pos
+        );
+      }
+      normalizeLikePattern(
+        value,
+        this.limits.maxLikePatternLength,
+        this.limits.maxLikeWildcards
       );
     }
 
@@ -192,6 +258,13 @@ class Parser {
     const columns: ColumnDef[] = [];
 
     do {
+      if (columns.length >= this.limits.maxColumnsPerBox) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `Box schema exceeds maximum of ${this.limits.maxColumnsPerBox} columns`,
+          this.current().pos
+        );
+      }
       const colName = this.expectIdentifier('column name');
       const typeTok = this.current();
       if (typeTok.kind !== 'KEYWORD' || !COLUMN_TYPES.has(typeTok.upper as ColumnType)) {
@@ -222,6 +295,13 @@ class Parser {
     const rows: CellValue[][] = [this.parseLiteralTuple()];
     while (this.current().kind === 'COMMA') {
       this.advance();
+      if (rows.length >= this.limits.maxInsertBatchRows) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `PUT_IN batch exceeds maximum of ${this.limits.maxInsertBatchRows} rows`,
+          this.current().pos
+        );
+      }
       rows.push(this.parseLiteralTuple());
     }
 
@@ -242,6 +322,7 @@ class Parser {
 
     let when: WhereExpr | undefined;
     if (this.matchKeyword('WHEN')) {
+      this.whereNodeCount = 0;
       when = this.parseWhereExpr();
     }
 
@@ -276,6 +357,13 @@ class Parser {
           limitTok.pos
         );
       }
+      if (parsed > this.limits.maxResultRows) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `ONLY limit ${parsed} exceeds maximum result size of ${this.limits.maxResultRows} rows`,
+          limitTok.pos
+        );
+      }
       only = parsed;
     }
 
@@ -288,6 +376,13 @@ class Parser {
 
     const assignments: { column: string; value: CellValue }[] = [];
     do {
+      if (assignments.length >= this.limits.maxColumnsPerBox) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `SET clause exceeds maximum of ${this.limits.maxColumnsPerBox} assignments`,
+          this.current().pos
+        );
+      }
       const column = this.expectIdentifier('column name');
       const eqTok = this.current();
       if (eqTok.kind !== 'OPERATOR' || eqTok.value !== '=') {
@@ -304,6 +399,7 @@ class Parser {
 
     let when: WhereExpr | undefined;
     if (this.matchKeyword('WHEN')) {
+      this.whereNodeCount = 0;
       when = this.parseWhereExpr();
     }
 
@@ -315,6 +411,7 @@ class Parser {
     const boxName = this.expectIdentifier('box name');
     let when: WhereExpr | undefined;
     if (this.matchKeyword('WHEN')) {
+      this.whereNodeCount = 0;
       when = this.parseWhereExpr();
     }
     return { kind: 'BYE_BYE', polite, boxName, when };
@@ -370,6 +467,14 @@ class Parser {
       }
       if (this.current().kind === 'EOF') break;
 
+      if (statements.length >= this.limits.maxStatements) {
+        throw new ReiSqlError(
+          'LIMIT_ERROR',
+          `Batch exceeds maximum of ${this.limits.maxStatements} statements`,
+          this.current().pos
+        );
+      }
+
       const stmt = this.parseSingleStatement();
       statements.push(stmt);
 
@@ -389,7 +494,8 @@ class Parser {
   }
 }
 
-export function parseStatements(source: string): Statement[] {
-  const tokens = tokenize(source);
-  return new Parser(tokens).parseAll();
+export function parseStatements(source: string, limitOverrides?: Partial<SecurityLimits>): Statement[] {
+  const limits = resolveSecurityLimits(limitOverrides);
+  const tokens = tokenize(source, limits);
+  return new Parser(tokens, limits).parseAll();
 }

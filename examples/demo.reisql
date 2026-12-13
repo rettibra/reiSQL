@@ -1,0 +1,19 @@
+-- reiSQL Demo Script 🌸
+# Cute mini database showcase!
+
+PLEASE SUMMON_BOX kucing (id INT, nama TEXT, berat NUM, lucu BOOL)~
+
+PUT_IN kucing (id, nama, berat, lucu) VALUES
+  (1, "Mochi", 3.4, YES),
+  (2, "Matcha", 4.1, YES),
+  (3, "Chonk", 7.8, true),
+  (4, "Grumpy", 5.0, NO):3
+
+LIST_BOXES;
+PEEK_SCHEMA kucing~
+
+PEEK * FROM kucing WHEN lucu = YES AND berat < 5.0 SORT berat DESC ONLY 5~
+PAT_UPDATE kucing SET nama = "Mochi Gemoy" WHEN id = 1;
+PEEK id, nama, lucu FROM kucing WHEN nama LIKE "%Gemoy%"~
+BYE_BYE FROM kucing WHEN id = 4~
+PEEK * FROM kucing SORT id ASC:3

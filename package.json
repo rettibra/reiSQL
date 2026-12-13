@@ -1,0 +1,29 @@
+{
+  "name": "reisql",
+  "version": "1.0.0",
+  "description": "reiSQL — Cute mini relational database engine & query language built with TypeScript + Node.js",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "bin": {
+    "reisql": "dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/src/cli.js",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "keywords": [
+    "sql",
+    "database",
+    "interpreter",
+    "lexer",
+    "parser",
+    "typescript",
+    "cute"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}
